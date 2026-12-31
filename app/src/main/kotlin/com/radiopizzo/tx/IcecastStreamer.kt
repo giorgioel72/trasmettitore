@@ -21,29 +21,10 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocketFactory
 
-enum class AudioSourceMode {
-    MIC,
-    FILE
-}
-
-data class StreamConfig(
-    val host: String,
-    val port: Int,
-    val mount: String,
-    val password: String,
-    val useTls: Boolean,
-    val sourceMode: AudioSourceMode = AudioSourceMode.MIC,
-    val trackUri: String? = null,
-    val loopTrack: Boolean = false,
-    val user: String = "source",
-    val sampleRate: Int = 44100,
-    val bitRate: Int = 128_000
-)
-
 class IcecastStreamer(
     private val context: Context,
     private val config: StreamConfig,
-    private val onStatus: (String) -> Unit
+    private val onStatus: (String, Int) -> Unit
 ) {
     private val running = AtomicBoolean(false)
     private var workerThread: Thread? = null
@@ -103,7 +84,7 @@ class IcecastStreamer(
 
             val responseLine = reader.readLine() ?: ""
             if (!responseLine.contains("200") && !responseLine.contains("OK")) {
-                onStatus("Icecast rifiutato: $responseLine")
+                onStatus("Icecast rifiutato: $responseLine", -1)
                 return
             }
 
@@ -116,7 +97,7 @@ class IcecastStreamer(
                     AudioFormat.ENCODING_PCM_16BIT
                 )
                 if (minBuf <= 0) {
-                    onStatus("Errore buffer AudioRecord")
+                    onStatus("Errore buffer AudioRecord", -1)
                     return
                 }
                 recorder = AudioRecord(
@@ -127,7 +108,7 @@ class IcecastStreamer(
                     minBuf * 2
                 )
                 recorder.startRecording()
-                onStatus("In onda (MIC) su ${config.host}:${config.port}$mountPath")
+                onStatus("In onda (MIC) su $mountPath", -1)
 
                 val pcmBuffer = ByteArray(minBuf)
                 while (running.get() && !Thread.currentThread().isInterrupted) {
@@ -137,21 +118,25 @@ class IcecastStreamer(
                     }
                 }
             } else {
-                val uriStr = config.trackUri
-                if (uriStr.isNullOrBlank()) {
-                    onStatus("Seleziona un brano dal telefono")
+                if (config.playlist.isEmpty()) {
+                    onStatus("Playlist vuota", -1)
                     return
                 }
-                val uri = Uri.parse(uriStr)
-                onStatus("In onda (BRANO) su ${config.host}:${config.port}$mountPath")
-                streamFilePcm(uri, encoder, out)
+                do {
+                    for ((idx, track) in config.playlist.withIndex()) {
+                        if (!running.get()) break
+                        onStatus("In onda (${idx + 1}/${config.playlist.size}): ${track.title}", idx)
+                        streamSingleTrack(Uri.parse(track.uri), encoder, out)
+                    }
+                } while (running.get() && config.loopPlaylist)
+
                 if (running.get()) {
-                    onStatus("Brano terminato")
+                    onStatus("Playlist completata", -1)
                 }
             }
         } catch (e: Exception) {
             if (running.get()) {
-                onStatus("Errore stream: ${e.message}")
+                onStatus("Errore stream: ${e.message}", -1)
             }
         } finally {
             running.set(false)
@@ -160,11 +145,11 @@ class IcecastStreamer(
             try { encoder.stop() } catch (_: Exception) {}
             try { encoder.release() } catch (_: Exception) {}
             try { socket?.close() } catch (_: Exception) {}
-            onStatus("Disconnesso")
+            onStatus("Disconnesso", -1)
         }
     }
 
-    private fun streamFilePcm(
+    private fun streamSingleTrack(
         uri: Uri,
         encoder: MediaCodec,
         out: BufferedOutputStream
@@ -173,95 +158,93 @@ class IcecastStreamer(
         val startNs = System.nanoTime()
         var totalPcmBytesSent = 0L
 
-        do {
-            val extractor = MediaExtractor()
-            var decoder: MediaCodec? = null
-            try {
-                val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
-                    ?: throw IllegalStateException("Impossibile aprire il file audio")
-                afd.use {
-                    extractor.setDataSource(it.fileDescriptor, it.startOffset, it.length)
-                }
-
-                var audioTrackIndex = -1
-                var inputFormat: MediaFormat? = null
-                for (i in 0 until extractor.trackCount) {
-                    val fmt = extractor.getTrackFormat(i)
-                    val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                    if (mime.startsWith("audio/")) {
-                        audioTrackIndex = i
-                        inputFormat = fmt
-                        break
-                    }
-                }
-                if (audioTrackIndex < 0 || inputFormat == null) {
-                    throw IllegalStateException("Traccia audio non trovata nel file")
-                }
-
-                extractor.selectTrack(audioTrackIndex)
-                val mime = inputFormat.getString(MediaFormat.KEY_MIME)!!
-                val srcRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                val srcChannels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-
-                decoder = MediaCodec.createDecoderByType(mime)
-                decoder.configure(inputFormat, null, null, 0)
-                decoder.start()
-
-                var inputEos = false
-                var outputEos = false
-                val info = MediaCodec.BufferInfo()
-
-                while (running.get() && !outputEos) {
-                    if (!inputEos) {
-                        val inIdx = decoder.dequeueInputBuffer(5000)
-                        if (inIdx >= 0) {
-                            val inBuf = decoder.getInputBuffer(inIdx)
-                            val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
-                            if (sampleSize < 0) {
-                                decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputEos = true
-                            } else {
-                                val pts = extractor.sampleTime
-                                decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
-                                extractor.advance()
-                            }
-                        }
-                    }
-
-                    val outIdx = decoder.dequeueOutputBuffer(info, 5000)
-                    if (outIdx >= 0) {
-                        val outBuf = decoder.getOutputBuffer(outIdx)
-                        if (outBuf != null && info.size > 0) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            val rawPcm = ByteArray(info.size)
-                            outBuf.get(rawPcm)
-
-                            val monoPcm = downmixToMono16(rawPcm, srcChannels)
-                            val resampledPcm = resampleLinear16(monoPcm, srcRate, config.sampleRate)
-
-                            val expectedElapsedNs = ((totalPcmBytesSent / bytesPerSecond) * 1_000_000_000.0).toLong()
-                            val actualElapsedNs = System.nanoTime() - startNs
-                            val sleepNs = expectedElapsedNs - actualElapsedNs
-                            if (sleepNs > 5_000_000L) {
-                                Thread.sleep(sleepNs / 1_000_000L)
-                            }
-
-                            feedEncoderAndFlush(encoder, out, resampledPcm, resampledPcm.size)
-                            totalPcmBytesSent += resampledPcm.size
-                        }
-                        decoder.releaseOutputBuffer(outIdx, false)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            outputEos = true
-                        }
-                    }
-                }
-            } finally {
-                try { decoder?.stop() } catch (_: Exception) {}
-                try { decoder?.release() } catch (_: Exception) {}
-                extractor.release()
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        try {
+            val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
+                ?: throw IllegalStateException("Impossibile aprire il file audio")
+            afd.use {
+                extractor.setDataSource(it.fileDescriptor, it.startOffset, it.length)
             }
-        } while (running.get() && config.loopTrack)
+
+            var audioTrackIndex = -1
+            var inputFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    inputFormat = fmt
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || inputFormat == null) {
+                throw IllegalStateException("Traccia audio non trovata")
+            }
+
+            extractor.selectTrack(audioTrackIndex)
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME)!!
+            val srcRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            val srcChannels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+            decoder = MediaCodec.createDecoderByType(mime)
+            decoder.configure(inputFormat, null, null, 0)
+            decoder.start()
+
+            var inputEos = false
+            var outputEos = false
+            val info = MediaCodec.BufferInfo()
+
+            while (running.get() && !outputEos) {
+                if (!inputEos) {
+                    val inIdx = decoder.dequeueInputBuffer(5000)
+                    if (inIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inIdx)
+                        val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
+                        if (sampleSize < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputEos = true
+                        } else {
+                            val pts = extractor.sampleTime
+                            decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outIdx = decoder.dequeueOutputBuffer(info, 5000)
+                if (outIdx >= 0) {
+                    val outBuf = decoder.getOutputBuffer(outIdx)
+                    if (outBuf != null && info.size > 0) {
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val rawPcm = ByteArray(info.size)
+                        outBuf.get(rawPcm)
+
+                        val monoPcm = downmixToMono16(rawPcm, srcChannels)
+                        val resampledPcm = resampleLinear16(monoPcm, srcRate, config.sampleRate)
+
+                        val expectedElapsedNs = ((totalPcmBytesSent / bytesPerSecond) * 1_000_000_000.0).toLong()
+                        val actualElapsedNs = System.nanoTime() - startNs
+                        val sleepNs = expectedElapsedNs - actualElapsedNs
+                        if (sleepNs > 5_000_000L) {
+                            Thread.sleep(sleepNs / 1_000_000L)
+                        }
+
+                        feedEncoderAndFlush(encoder, out, resampledPcm, resampledPcm.size)
+                        totalPcmBytesSent += resampledPcm.size
+                    }
+                    decoder.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputEos = true
+                    }
+                }
+            }
+        } finally {
+            try { decoder?.stop() } catch (_: Exception) {}
+            try { decoder?.release() } catch (_: Exception) {}
+            extractor.release()
+        }
     }
 
     private fun downmixToMono16(pcm: ByteArray, channels: Int): ByteArray {
@@ -270,14 +253,10 @@ class IcecastStreamer(
         val frames = shortBuf.remaining() / channels
         val out = ByteArrayOutputStream(frames * 2)
         val outBuf = ByteBuffer.allocate(frames * 2).order(ByteOrder.LITTLE_ENDIAN)
-
         for (i in 0 until frames) {
             var sum = 0
-            for (c in 0 until channels) {
-                sum += shortBuf.get(i * channels + c).toInt()
-            }
-            val avg = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-            outBuf.putShort(avg)
+            for (c in 0 until channels) sum += shortBuf.get(i * channels + c).toInt()
+            outBuf.putShort((sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
         }
         out.write(outBuf.array())
         return out.toByteArray()
@@ -289,7 +268,6 @@ class IcecastStreamer(
         val srcSamples = srcBuf.remaining()
         val ratio = srcRate.toDouble() / dstRate.toDouble()
         val dstSamples = (srcSamples / ratio).toInt().coerceAtLeast(1)
-
         val outBuf = ByteBuffer.allocate(dstSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until dstSamples) {
             val pos = i * ratio
@@ -298,24 +276,14 @@ class IcecastStreamer(
             val frac = pos - idx0
             val s0 = srcBuf.get(idx0).toDouble()
             val s1 = srcBuf.get(idx1).toDouble()
-            val sample = (s0 + (s1 - s0) * frac)
-                .toInt()
-                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                .toShort()
-            outBuf.putShort(sample)
+            outBuf.putShort((s0 + (s1 - s0) * frac).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
         }
         return outBuf.array()
     }
 
-    private fun feedEncoderAndFlush(
-        encoder: MediaCodec,
-        out: BufferedOutputStream,
-        pcmData: ByteArray,
-        length: Int
-    ) {
+    private fun feedEncoderAndFlush(encoder: MediaCodec, out: BufferedOutputStream, pcmData: ByteArray, length: Int) {
         var offset = 0
         val info = MediaCodec.BufferInfo()
-
         while (offset < length && running.get()) {
             val inIndex = encoder.dequeueInputBuffer(5000)
             if (inIndex >= 0) {
@@ -333,17 +301,11 @@ class IcecastStreamer(
         drainEncoder(encoder, out, info)
     }
 
-    private fun drainEncoder(
-        encoder: MediaCodec,
-        out: BufferedOutputStream,
-        bufferInfo: MediaCodec.BufferInfo
-    ) {
+    private fun drainEncoder(encoder: MediaCodec, out: BufferedOutputStream, bufferInfo: MediaCodec.BufferInfo) {
         var outIndex = encoder.dequeueOutputBuffer(bufferInfo, 0)
         while (outIndex >= 0) {
             val outBuf = encoder.getOutputBuffer(outIndex)
-            if (outBuf != null && bufferInfo.size > 0 &&
-                (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
-            ) {
+            if (outBuf != null && bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                 outBuf.position(bufferInfo.offset)
                 outBuf.limit(bufferInfo.offset + bufferInfo.size)
                 val frame = ByteArray(bufferInfo.size)
@@ -359,9 +321,7 @@ class IcecastStreamer(
     private fun openSocket(): Socket {
         return if (config.useTls) {
             val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val ssl = factory.createSocket()
-            ssl.connect(InetSocketAddress(config.host, config.port), 10_000)
-            ssl
+            factory.createSocket().apply { connect(InetSocketAddress(config.host, config.port), 10_000) }
         } else {
             Socket().apply { connect(InetSocketAddress(config.host, config.port), 10_000) }
         }
@@ -369,15 +329,9 @@ class IcecastStreamer(
 
     private fun wrapAdts(aacData: ByteArray, sampleRate: Int, channels: Int): ByteArray {
         val freqIdx = when (sampleRate) {
-            48000 -> 3
-            44100 -> 4
-            32000 -> 5
-            24000 -> 6
-            22050 -> 7
-            16000 -> 8
-            else -> 4
+            48000 -> 3; 44100 -> 4; 32000 -> 5; 24000 -> 6; 22050 -> 7; 16000 -> 8; else -> 4
         }
-        val profile = 2 // AAC-LC
+        val profile = 2
         val frameLength = aacData.size + 7
         val header = ByteArray(7)
         header[0] = 0xFF.toByte()
