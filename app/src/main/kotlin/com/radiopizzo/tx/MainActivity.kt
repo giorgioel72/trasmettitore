@@ -39,10 +39,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var radioPlaylist: RadioButton
     private lateinit var textQueueCount: TextView
     private lateinit var textStatus: TextView
+    private lateinit var btnTalkover: Button
     private lateinit var adapter: PlaylistAdapter
 
     private val tracks = mutableListOf<PlaylistTrack>()
     private var selectedMount: String = ""
+    private var talkoverActive: Boolean = false
     private val prefs by lazy { getSharedPreferences("tx_prefs", Context.MODE_PRIVATE) }
 
     private val pickTracksLauncher = registerForActivityResult(
@@ -72,6 +74,13 @@ class MainActivity : AppCompatActivity() {
         if (micOk) launchService() else textStatus.text = "Stato: Permesso microfono negato"
     }
 
+    private val talkoverPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) setTalkoverState(true)
+        else textStatus.text = "Stato: Permesso microfono negato per Talkover"
+    }
+
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val status = intent?.getStringExtra(LiveBroadcastService.EXTRA_STATUS) ?: return
@@ -90,6 +99,7 @@ class MainActivity : AppCompatActivity() {
         radioPlaylist = findViewById(R.id.radioPlaylist)
         textQueueCount = findViewById(R.id.textQueueCount)
         textStatus = findViewById(R.id.textStatus)
+        btnTalkover = findViewById(R.id.btnTalkover)
 
         tracks.addAll(PlaylistStore.load(this))
         adapter = PlaylistAdapter(
@@ -152,11 +162,23 @@ class MainActivity : AppCompatActivity() {
             updateQueueLabel()
         }
 
+        btnTalkover.setOnClickListener {
+            val nextState = !talkoverActive
+            if (nextState && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                talkoverPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            } else {
+                setTalkoverState(nextState)
+            }
+        }
+        updateTalkoverUi()
+
         findViewById<Button>(R.id.btnStart).setOnClickListener {
             ensurePermissionsAndStart()
         }
 
         findViewById<Button>(R.id.btnStop).setOnClickListener {
+            talkoverActive = false
+            updateTalkoverUi()
             startService(Intent(this, LiveBroadcastService::class.java).apply {
                 action = LiveBroadcastService.ACTION_STOP
             })
@@ -178,6 +200,20 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         unregisterReceiver(statusReceiver)
         super.onPause()
+    }
+
+    private fun setTalkoverState(enabled: Boolean) {
+        talkoverActive = enabled
+        updateTalkoverUi()
+        val intent = Intent(this, LiveBroadcastService::class.java).apply {
+            action = LiveBroadcastService.ACTION_TALKOVER
+            putExtra(LiveBroadcastService.EXTRA_TALKOVER_ENABLED, enabled)
+        }
+        startService(intent)
+    }
+
+    private fun updateTalkoverUi() {
+        btnTalkover.text = if (talkoverActive) "Talkover: ON" else "Talkover"
     }
 
     private fun currentMode(): AudioSourceMode =
@@ -211,6 +247,7 @@ class MainActivity : AppCompatActivity() {
             action = LiveBroadcastService.ACTION_START
             putExtra(LiveBroadcastService.EXTRA_SOURCE_MODE, mode.name)
             putExtra(LiveBroadcastService.EXTRA_MOUNT, selectedMount)
+            putExtra(LiveBroadcastService.EXTRA_TALKOVER_ENABLED, talkoverActive)
         }
         ContextCompat.startForegroundService(this, intent)
         textStatus.text = "Stato: Connessione in corso..."
