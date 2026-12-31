@@ -20,6 +20,11 @@
             android:foregroundServiceType="microphone" />
 
         <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:label="Impostazioni" />
+
+        <activity
             android:name=".MainActivity"
             android:exported="true">
             <intent-filter>
