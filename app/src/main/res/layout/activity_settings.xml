@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Impostazioni Server Icecast"
+            android:textSize="20sp"
+            android:textStyle="bold"
+            android:layout_marginBottom="14dp" />
+
+        <EditText
+            android:id="@+id/editHost"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Host (es. stream.radiopizzo.it)"
+            android:inputType="textUri"
+            android:layout_marginBottom="10dp" />
+
+        <EditText
+            android:id="@+id/editPort"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Porta (es. 8000 o 443)"
+            android:inputType="number"
+            android:layout_marginBottom="10dp" />
+
+        <EditText
+            android:id="@+id/editMount"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Mount predefinito (es. /live)"
+            android:inputType="text"
+            android:layout_marginBottom="10dp" />
+
+        <EditText
+            android:id="@+id/editPassword"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Password source Icecast"
+            android:inputType="textPassword"
+            android:layout_marginBottom="10dp" />
+
+        <CheckBox
+            android:id="@+id/checkTls"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Usa SSL/TLS (Cloudflare Tunnel / HTTPS)"
+            android:layout_marginBottom="10dp" />
+
+        <CheckBox
+            android:id="@+id/checkLoopPlaylist"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Ripeti playlist in loop"
+            android:layout_marginBottom="18dp" />
+
+        <Button
+            android:id="@+id/btnSaveSettings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Salva impostazioni" />
+    </LinearLayout>
+</ScrollView>
