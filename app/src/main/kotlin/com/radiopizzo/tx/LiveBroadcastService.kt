@@ -23,6 +23,8 @@ class LiveBroadcastService : Service() {
         const val EXTRA_MOUNT = "mount"
         const val EXTRA_PASSWORD = "password"
         const val EXTRA_TLS = "tls"
+        const val EXTRA_SOURCE_MODE = "source_mode"
+        const val EXTRA_TRACK_URI = "track_uri"
 
         private const val CHANNEL_ID = "radio_pizzo_tx_channel"
         private const val NOTIF_ID = 101
@@ -39,12 +41,16 @@ class LiveBroadcastService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                val modeName = intent.getStringExtra(EXTRA_SOURCE_MODE) ?: AudioSourceMode.MIC.name
+                val mode = runCatching { AudioSourceMode.valueOf(modeName) }.getOrDefault(AudioSourceMode.MIC)
                 val cfg = StreamConfig(
                     host = intent.getStringExtra(EXTRA_HOST).orEmpty(),
                     port = intent.getIntExtra(EXTRA_PORT, 8000),
                     mount = intent.getStringExtra(EXTRA_MOUNT).orEmpty(),
                     password = intent.getStringExtra(EXTRA_PASSWORD).orEmpty(),
-                    useTls = intent.getBooleanExtra(EXTRA_TLS, false)
+                    useTls = intent.getBooleanExtra(EXTRA_TLS, false),
+                    sourceMode = mode,
+                    trackUri = intent.getStringExtra(EXTRA_TRACK_URI)
                 )
                 startBroadcast(cfg)
                 return START_STICKY
@@ -58,7 +64,7 @@ class LiveBroadcastService : Service() {
         startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_text_live)))
 
         streamer?.stop()
-        streamer = IcecastStreamer(cfg) { status ->
+        streamer = IcecastStreamer(this, cfg) { status ->
             updateNotification(status)
             sendBroadcast(Intent(ACTION_STATUS).apply {
                 setPackage(packageName)
