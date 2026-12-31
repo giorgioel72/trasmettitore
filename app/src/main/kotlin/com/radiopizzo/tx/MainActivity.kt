@@ -6,14 +6,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.RadioButton
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -43,15 +46,38 @@ class MainActivity : AppCompatActivity() {
     private lateinit var editMount: EditText
     private lateinit var editPassword: EditText
     private lateinit var checkTls: CheckBox
+    private lateinit var radioMic: RadioButton
+    private lateinit var radioFile: RadioButton
+    private lateinit var textTrackName: TextView
     private lateinit var textStatus: TextView
 
+    private var selectedTrackUri: String? = null
     private val prefs by lazy { getSharedPreferences("tx_prefs", Context.MODE_PRIVATE) }
+
+    private val pickAudioLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {}
+
+            selectedTrackUri = uri.toString()
+            textTrackName.text = queryDisplayName(uri) ?: uri.lastPathSegment ?: "Brano selezionato"
+            radioFile.isChecked = true
+            saveConfig()
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true
-        if (audioGranted) {
+        val mode = currentSourceMode()
+        val micOk = mode == AudioSourceMode.FILE || grants[Manifest.permission.RECORD_AUDIO] == true
+        if (micOk) {
             launchService()
         } else {
             textStatus.text = "Stato: Permesso microfono negato"
@@ -75,6 +101,9 @@ class MainActivity : AppCompatActivity() {
         editMount = findViewById(R.id.editMount)
         editPassword = findViewById(R.id.editPassword)
         checkTls = findViewById(R.id.checkTls)
+        radioMic = findViewById(R.id.radioMic)
+        radioFile = findViewById(R.id.radioFile)
+        textTrackName = findViewById(R.id.textTrackName)
         textStatus = findViewById(R.id.textStatus)
 
         spinnerPresets.adapter = ArrayAdapter(
@@ -96,6 +125,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        findViewById<Button>(R.id.btnPickTrack).setOnClickListener {
+            pickAudioLauncher.launch(arrayOf("audio/*"))
         }
 
         findViewById<Button>(R.id.btnStart).setOnClickListener {
@@ -127,12 +160,25 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    private fun currentSourceMode(): AudioSourceMode =
+        if (radioFile.isChecked) AudioSourceMode.FILE else AudioSourceMode.MIC
+
     private fun loadSavedConfig() {
         editHost.setText(prefs.getString("host", "") ?: "")
         editPort.setText(prefs.getInt("port", 8000).toString())
         editMount.setText(prefs.getString("mount", "/live") ?: "/live")
         editPassword.setText(prefs.getString("password", "") ?: "")
         checkTls.isChecked = prefs.getBoolean("tls", false)
+
+        val savedMode = prefs.getString("source_mode", AudioSourceMode.MIC.name)
+        radioFile.isChecked = savedMode == AudioSourceMode.FILE.name
+        radioMic.isChecked = !radioFile.isChecked
+
+        selectedTrackUri = prefs.getString("track_uri", null)
+        if (!selectedTrackUri.isNullOrBlank()) {
+            val uri = Uri.parse(selectedTrackUri)
+            textTrackName.text = queryDisplayName(uri) ?: uri.lastPathSegment ?: "Brano salvato"
+        }
     }
 
     private fun saveConfig() {
@@ -143,11 +189,16 @@ class MainActivity : AppCompatActivity() {
             .putString("mount", editMount.text.toString().trim())
             .putString("password", editPassword.text.toString())
             .putBoolean("tls", checkTls.isChecked)
+            .putString("source_mode", currentSourceMode().name)
+            .putString("track_uri", selectedTrackUri)
             .apply()
     }
 
     private fun ensurePermissionsAndStart() {
-        val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        val needed = mutableListOf<String>()
+        if (currentSourceMode() == AudioSourceMode.MIC) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -162,6 +213,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchService() {
+        val mode = currentSourceMode()
+        if (mode == AudioSourceMode.FILE && selectedTrackUri.isNullOrBlank()) {
+            textStatus.text = "Stato: Seleziona prima un brano"
+            return
+        }
+
         val intent = Intent(this, LiveBroadcastService::class.java).apply {
             action = LiveBroadcastService.ACTION_START
             putExtra(LiveBroadcastService.EXTRA_HOST, editHost.text.toString().trim())
@@ -169,8 +226,20 @@ class MainActivity : AppCompatActivity() {
             putExtra(LiveBroadcastService.EXTRA_MOUNT, editMount.text.toString().trim())
             putExtra(LiveBroadcastService.EXTRA_PASSWORD, editPassword.text.toString())
             putExtra(LiveBroadcastService.EXTRA_TLS, checkTls.isChecked)
+            putExtra(LiveBroadcastService.EXTRA_SOURCE_MODE, mode.name)
+            putExtra(LiveBroadcastService.EXTRA_TRACK_URI, selectedTrackUri)
         }
         ContextCompat.startForegroundService(this, intent)
         textStatus.text = "Stato: Connessione in corso..."
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else null
+            }
     }
 }
