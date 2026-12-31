@@ -1,72 +1,122 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:orientation="vertical"
     android:padding="16dp">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical">
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="10dp">
 
         <TextView
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:text="Impostazioni Server Icecast"
+            android:layout_weight="1"
+            android:text="Radio Pizzo TX"
             android:textSize="20sp"
-            android:textStyle="bold"
-            android:layout_marginBottom="14dp" />
-
-        <EditText
-            android:id="@+id/editHost"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Host (es. stream.radiopizzo.it)"
-            android:inputType="textUri"
-            android:layout_marginBottom="10dp" />
-
-        <EditText
-            android:id="@+id/editPort"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Porta (es. 8000 o 443)"
-            android:inputType="number"
-            android:layout_marginBottom="10dp" />
-
-        <EditText
-            android:id="@+id/editMount"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Mount predefinito (es. /live)"
-            android:inputType="text"
-            android:layout_marginBottom="10dp" />
-
-        <EditText
-            android:id="@+id/editPassword"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Password source Icecast"
-            android:inputType="textPassword"
-            android:layout_marginBottom="10dp" />
-
-        <CheckBox
-            android:id="@+id/checkTls"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Usa SSL/TLS (Cloudflare Tunnel / HTTPS)"
-            android:layout_marginBottom="10dp" />
-
-        <CheckBox
-            android:id="@+id/checkLoopPlaylist"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Ripeti playlist in loop"
-            android:layout_marginBottom="18dp" />
+            android:textStyle="bold" />
 
         <Button
-            android:id="@+id/btnSaveSettings"
-            android:layout_width="match_parent"
+            android:id="@+id/btnSettings"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Salva impostazioni" />
+            android:text="Impostazioni" />
     </LinearLayout>
-</ScrollView>
+
+    <Spinner
+        android:id="@+id/spinnerPresets"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp" />
+
+    <RadioGroup
+        android:id="@+id/radioSource"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:layout_marginBottom="8dp">
+
+        <RadioButton
+            android:id="@+id/radioMic"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:checked="true"
+            android:text="Microfono" />
+
+        <RadioButton
+            android:id="@+id/radioPlaylist"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Playlist" />
+    </RadioGroup>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:layout_marginBottom="8dp">
+
+        <Button
+            android:id="@+id/btnAddTracks"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Cerca e aggiungi brani"
+            android:layout_marginEnd="8dp" />
+
+        <Button
+            android:id="@+id/btnClearQueue"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Svuota" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/textQueueCount"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Coda: 0 brani"
+        android:textStyle="bold"
+        android:layout_marginBottom="4dp" />
+
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/recyclerPlaylist"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:layout_marginBottom="10dp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnStart"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Avvia trasmissione"
+            android:layout_marginEnd="8dp" />
+
+        <Button
+            android:id="@+id/btnStop"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Stop" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/textStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Stato: Pronto"
+        android:paddingTop="10dp" />
+</LinearLayout>
