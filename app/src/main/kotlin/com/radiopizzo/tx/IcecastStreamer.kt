@@ -56,6 +56,7 @@ class IcecastStreamer(
 
         var recorder: AudioRecord? = null
         var socket: Socket? = null
+        var hadError = false
 
         try {
             socket = openSocket()
@@ -70,6 +71,7 @@ class IcecastStreamer(
 
             val headers = buildString {
                 append("SOURCE $mountPath HTTP/1.0\r\n")
+                append("Host: ${config.host}\r\n")
                 append("Authorization: Basic $authToken\r\n")
                 append("Content-Type: audio/aac\r\n")
                 append("User-Agent: RadioPizzoTX/1.0\r\n")
@@ -84,7 +86,8 @@ class IcecastStreamer(
 
             val responseLine = reader.readLine() ?: ""
             if (!responseLine.contains("200") && !responseLine.contains("OK")) {
-                onStatus("Icecast rifiutato: $responseLine", -1)
+                hadError = true
+                onStatus("Icecast rifiutato: ${responseLine.ifBlank { "risposta vuota" }}", -1)
                 return
             }
 
@@ -97,6 +100,7 @@ class IcecastStreamer(
                     AudioFormat.ENCODING_PCM_16BIT
                 )
                 if (minBuf <= 0) {
+                    hadError = true
                     onStatus("Errore buffer AudioRecord", -1)
                     return
                 }
@@ -119,6 +123,7 @@ class IcecastStreamer(
                 }
             } else {
                 if (config.playlist.isEmpty()) {
+                    hadError = true
                     onStatus("Playlist vuota", -1)
                     return
                 }
@@ -136,7 +141,8 @@ class IcecastStreamer(
             }
         } catch (e: Exception) {
             if (running.get()) {
-                onStatus("Errore stream: ${e.message}", -1)
+                hadError = true
+                onStatus("Errore stream: ${e.message ?: e.javaClass.simpleName}", -1)
             }
         } finally {
             running.set(false)
@@ -145,7 +151,9 @@ class IcecastStreamer(
             try { encoder.stop() } catch (_: Exception) {}
             try { encoder.release() } catch (_: Exception) {}
             try { socket?.close() } catch (_: Exception) {}
-            onStatus("Disconnesso", -1)
+            if (!hadError) {
+                onStatus("Disconnesso", -1)
+            }
         }
     }
 
