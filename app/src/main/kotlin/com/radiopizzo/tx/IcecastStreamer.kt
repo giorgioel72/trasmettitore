@@ -18,7 +18,6 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocketFactory
 
@@ -31,7 +30,14 @@ class IcecastStreamer(
     private val talkoverEnabled = AtomicBoolean(false)
     private var workerThread: Thread? = null
 
-    private val micQueue = ConcurrentLinkedQueue<ShortArray>()
+    // Buffer FIFO continuo per la voce (evita buchi e "a tratti" tra chunk disallineati)
+    private val micBufferCapacity = (config.sampleRate * 2).coerceAtLeast(16384)
+    private val micRing = ShortArray(micBufferCapacity)
+    private var micWritePos = 0
+    private var micReadPos = 0
+    private var micAvailable = 0
+    private val micLock = Object()
+
     private var micCaptureThread: Thread? = null
     private var talkRecorder: AudioRecord? = null
     private var currentDuckGain = 1.0f
@@ -60,9 +66,48 @@ class IcecastStreamer(
 
     fun isTalkoverEnabled(): Boolean = talkoverEnabled.get()
 
+    private fun clearMicBuffer() {
+        synchronized(micLock) {
+            micWritePos = 0
+            micReadPos = 0
+            micAvailable = 0
+        }
+    }
+
+    private fun writeMicSamples(data: ShortArray, length: Int) {
+        if (length <= 0) return
+        synchronized(micLock) {
+            for (i in 0 until length) {
+                micRing[micWritePos] = data[i]
+                micWritePos = (micWritePos + 1) % micBufferCapacity
+                if (micAvailable < micBufferCapacity) {
+                    micAvailable++
+                } else {
+                    // Sovrascrivi il campione più vecchio per mantenere bassa la latenza
+                    micReadPos = (micReadPos + 1) % micBufferCapacity
+                }
+            }
+        }
+    }
+
+    private fun readMicSamples(dest: ShortArray, count: Int): Int {
+        synchronized(micLock) {
+            val toRead = minOf(count, micAvailable)
+            for (i in 0 until toRead) {
+                dest[i] = micRing[micReadPos]
+                micReadPos = (micReadPos + 1) % micBufferCapacity
+            }
+            micAvailable -= toRead
+            for (i in toRead until count) {
+                dest[i] = 0
+            }
+            return toRead
+        }
+    }
+
     private fun startTalkoverCapture() {
         if (micCaptureThread?.isAlive == true) return
-        micQueue.clear()
+        clearMicBuffer()
 
         val minBuf = AudioRecord.getMinBufferSize(
             config.sampleRate,
@@ -71,12 +116,13 @@ class IcecastStreamer(
         )
         if (minBuf <= 0) return
 
+        val safeBuf = maxOf(minBuf, config.sampleRate / 5)
         val recorder = AudioRecord(
             MediaRecorder.AudioSource.MIC,
             config.sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
+            safeBuf * 3
         )
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
@@ -87,21 +133,17 @@ class IcecastStreamer(
         recorder.startRecording()
 
         micCaptureThread = Thread({
-            val buf = ByteArray(minBuf)
+            val buf = ByteArray(safeBuf)
+            val shortTmp = ShortArray(safeBuf / 2)
             while (running.get() && talkoverEnabled.get() && !Thread.currentThread().isInterrupted) {
                 val read = recorder.read(buf, 0, buf.size)
-                if (read > 0) {
-                    val shortBuf = ByteBuffer.wrap(buf, 0, read)
+                if (read > 1) {
+                    val sampleCount = read / 2
+                    val shortBuf = ByteBuffer.wrap(buf, 0, sampleCount * 2)
                         .order(ByteOrder.LITTLE_ENDIAN)
                         .asShortBuffer()
-                    val chunk = ShortArray(shortBuf.remaining())
-                    shortBuf.get(chunk)
-
-                    // Mantieni la coda corta per evitare latenza o accumulo voce
-                    while (micQueue.size > 16) {
-                        micQueue.poll()
-                    }
-                    micQueue.offer(chunk)
+                    shortBuf.get(shortTmp, 0, sampleCount)
+                    writeMicSamples(shortTmp, sampleCount)
                 }
             }
         }, "MicTalkoverThread").apply { start() }
@@ -113,7 +155,7 @@ class IcecastStreamer(
         try { talkRecorder?.stop() } catch (_: Exception) {}
         try { talkRecorder?.release() } catch (_: Exception) {}
         talkRecorder = null
-        micQueue.clear()
+        clearMicBuffer()
     }
 
     private fun streamLoop() {
@@ -360,10 +402,12 @@ class IcecastStreamer(
         val outBuf = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
 
         val targetGain = if (talkActive) duckTarget else 1.0f
-        val step = 0.015f
+        val step = 0.008f
 
-        var micChunk = if (talkActive) micQueue.poll() else null
-        var micPos = 0
+        val voiceSamples = if (talkActive) ShortArray(count) else null
+        if (talkActive && voiceSamples != null) {
+            readMicSamples(voiceSamples, count)
+        }
 
         for (i in 0 until count) {
             if (currentDuckGain < targetGain) {
@@ -373,18 +417,7 @@ class IcecastStreamer(
             }
 
             val m = musicBuf.get(i) * currentDuckGain
-            var voiceSample = 0f
-
-            if (talkActive) {
-                if (micChunk == null || micPos >= micChunk.size) {
-                    micChunk = micQueue.poll()
-                    micPos = 0
-                }
-                if (micChunk != null && micPos < micChunk.size) {
-                    voiceSample = micChunk[micPos++] * micGain
-                }
-            }
-
+            val voiceSample = if (voiceSamples != null) voiceSamples[i] * micGain else 0f
             val mixed = (m + voiceSample).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             outBuf.putShort(mixed)
         }
