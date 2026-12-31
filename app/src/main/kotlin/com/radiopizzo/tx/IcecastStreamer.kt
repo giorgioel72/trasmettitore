@@ -44,7 +44,7 @@ class IcecastStreamer(
         val codecFormat = MediaFormat.createAudioFormat(
             MediaFormat.MIMETYPE_AUDIO_AAC,
             config.sampleRate,
-            1
+            2
         ).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             setInteger(MediaFormat.KEY_BIT_RATE, config.bitRate)
@@ -77,7 +77,7 @@ class IcecastStreamer(
                 append("User-Agent: RadioPizzoTX/1.0\r\n")
                 append("ice-name: Radio Pizzo Calabra TX\r\n")
                 append("ice-public: 0\r\n")
-                append("ice-audio-info: ice-samplerate=${config.sampleRate};ice-bitrate=${config.bitRate / 1000};ice-channels=1\r\n")
+                append("ice-audio-info: ice-samplerate=${config.sampleRate};ice-bitrate=${config.bitRate / 1000};ice-channels=2\r\n")
                 append("\r\n")
             }
 
@@ -118,7 +118,8 @@ class IcecastStreamer(
                 while (running.get() && !Thread.currentThread().isInterrupted) {
                     val readBytes = recorder.read(pcmBuffer, 0, pcmBuffer.size)
                     if (readBytes > 0) {
-                        feedEncoderAndFlush(encoder, out, pcmBuffer, readBytes)
+                        val stereoPcm = monoToStereo16(pcmBuffer.copyOf(readBytes))
+                        feedEncoderAndFlush(encoder, out, stereoPcm, stereoPcm.size)
                     }
                 }
             } else {
@@ -162,7 +163,7 @@ class IcecastStreamer(
         encoder: MediaCodec,
         out: BufferedOutputStream
     ) {
-        val bytesPerSecond = config.sampleRate * 2.0
+        val bytesPerSecond = config.sampleRate * 4.0
         val startNs = System.nanoTime()
         var totalPcmBytesSent = 0L
 
@@ -231,6 +232,7 @@ class IcecastStreamer(
 
                         val monoPcm = downmixToMono16(rawPcm, srcChannels)
                         val resampledPcm = resampleLinear16(monoPcm, srcRate, config.sampleRate)
+                        val stereoPcm = monoToStereo16(resampledPcm)
 
                         val expectedElapsedNs = ((totalPcmBytesSent / bytesPerSecond) * 1_000_000_000.0).toLong()
                         val actualElapsedNs = System.nanoTime() - startNs
@@ -239,8 +241,8 @@ class IcecastStreamer(
                             Thread.sleep(sleepNs / 1_000_000L)
                         }
 
-                        feedEncoderAndFlush(encoder, out, resampledPcm, resampledPcm.size)
-                        totalPcmBytesSent += resampledPcm.size
+                        feedEncoderAndFlush(encoder, out, stereoPcm, stereoPcm.size)
+                        totalPcmBytesSent += stereoPcm.size
                     }
                     decoder.releaseOutputBuffer(outIdx, false)
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -289,6 +291,18 @@ class IcecastStreamer(
         return outBuf.array()
     }
 
+    private fun monoToStereo16(monoPcm: ByteArray): ByteArray {
+        val srcBuf = ByteBuffer.wrap(monoPcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val samples = srcBuf.remaining()
+        val outBuf = ByteBuffer.allocate(samples * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until samples) {
+            val sample = srcBuf.get(i)
+            outBuf.putShort(sample)
+            outBuf.putShort(sample)
+        }
+        return outBuf.array()
+    }
+
     private fun feedEncoderAndFlush(encoder: MediaCodec, out: BufferedOutputStream, pcmData: ByteArray, length: Int) {
         var offset = 0
         val info = MediaCodec.BufferInfo()
@@ -318,7 +332,7 @@ class IcecastStreamer(
                 outBuf.limit(bufferInfo.offset + bufferInfo.size)
                 val frame = ByteArray(bufferInfo.size)
                 outBuf.get(frame)
-                out.write(wrapAdts(frame, config.sampleRate, 1))
+                out.write(wrapAdts(frame, config.sampleRate, 2))
                 out.flush()
             }
             encoder.releaseOutputBuffer(outIndex, false)
