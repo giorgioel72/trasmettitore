@@ -17,14 +17,10 @@ class LiveBroadcastService : Service() {
         const val ACTION_STOP = "com.radiopizzo.tx.ACTION_STOP"
         const val ACTION_STATUS = "com.radiopizzo.tx.ACTION_STATUS"
         const val EXTRA_STATUS = "status"
+        const val EXTRA_ACTIVE_INDEX = "active_index"
 
-        const val EXTRA_HOST = "host"
-        const val EXTRA_PORT = "port"
         const val EXTRA_MOUNT = "mount"
-        const val EXTRA_PASSWORD = "password"
-        const val EXTRA_TLS = "tls"
         const val EXTRA_SOURCE_MODE = "source_mode"
-        const val EXTRA_TRACK_URI = "track_uri"
 
         private const val CHANNEL_ID = "radio_pizzo_tx_channel"
         private const val NOTIF_ID = 101
@@ -41,16 +37,21 @@ class LiveBroadcastService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                val prefs = getSharedPreferences("tx_prefs", Context.MODE_PRIVATE)
                 val modeName = intent.getStringExtra(EXTRA_SOURCE_MODE) ?: AudioSourceMode.MIC.name
                 val mode = runCatching { AudioSourceMode.valueOf(modeName) }.getOrDefault(AudioSourceMode.MIC)
+                val mountOverride = intent.getStringExtra(EXTRA_MOUNT)
+                val mount = if (!mountOverride.isNullOrBlank()) mountOverride else (prefs.getString("mount", "/live") ?: "/live")
+
                 val cfg = StreamConfig(
-                    host = intent.getStringExtra(EXTRA_HOST).orEmpty(),
-                    port = intent.getIntExtra(EXTRA_PORT, 8000),
-                    mount = intent.getStringExtra(EXTRA_MOUNT).orEmpty(),
-                    password = intent.getStringExtra(EXTRA_PASSWORD).orEmpty(),
-                    useTls = intent.getBooleanExtra(EXTRA_TLS, false),
+                    host = prefs.getString("host", "") ?: "",
+                    port = prefs.getInt("port", 8000),
+                    mount = mount,
+                    password = prefs.getString("password", "") ?: "",
+                    useTls = prefs.getBoolean("tls", false),
                     sourceMode = mode,
-                    trackUri = intent.getStringExtra(EXTRA_TRACK_URI)
+                    playlist = PlaylistStore.load(this),
+                    loopPlaylist = prefs.getBoolean("loop_playlist", false)
                 )
                 startBroadcast(cfg)
                 return START_STICKY
@@ -64,11 +65,12 @@ class LiveBroadcastService : Service() {
         startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_text_live)))
 
         streamer?.stop()
-        streamer = IcecastStreamer(this, cfg) { status ->
+        streamer = IcecastStreamer(this, cfg) { status, activeIndex ->
             updateNotification(status)
             sendBroadcast(Intent(ACTION_STATUS).apply {
                 setPackage(packageName)
                 putExtra(EXTRA_STATUS, status)
+                putExtra(EXTRA_ACTIVE_INDEX, activeIndex)
             })
         }.also { it.start() }
     }
@@ -87,8 +89,7 @@ class LiveBroadcastService : Service() {
                 getString(R.string.notif_channel_name),
                 NotificationManager.IMPORTANCE_LOW
             )
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
@@ -102,8 +103,7 @@ class LiveBroadcastService : Service() {
     }
 
     private fun updateNotification(text: String) {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIF_ID, buildNotification(text))
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
 
     override fun onDestroy() {
