@@ -18,6 +18,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocketFactory
 
@@ -27,7 +28,13 @@ class IcecastStreamer(
     private val onStatus: (String, Int) -> Unit
 ) {
     private val running = AtomicBoolean(false)
+    private val talkoverEnabled = AtomicBoolean(false)
     private var workerThread: Thread? = null
+
+    private val micQueue = ConcurrentLinkedQueue<ShortArray>()
+    private var micCaptureThread: Thread? = null
+    private var talkRecorder: AudioRecord? = null
+    private var currentDuckGain = 1.0f
 
     fun start() {
         if (running.getAndSet(true)) return
@@ -36,8 +43,77 @@ class IcecastStreamer(
 
     fun stop() {
         running.set(false)
+        talkoverEnabled.set(false)
+        stopTalkoverCapture()
         workerThread?.interrupt()
         workerThread = null
+    }
+
+    fun setTalkoverEnabled(enabled: Boolean) {
+        talkoverEnabled.set(enabled)
+        if (enabled && running.get() && config.sourceMode == AudioSourceMode.PLAYLIST) {
+            startTalkoverCapture()
+        } else if (!enabled) {
+            stopTalkoverCapture()
+        }
+    }
+
+    fun isTalkoverEnabled(): Boolean = talkoverEnabled.get()
+
+    private fun startTalkoverCapture() {
+        if (micCaptureThread?.isAlive == true) return
+        micQueue.clear()
+
+        val minBuf = AudioRecord.getMinBufferSize(
+            config.sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) return
+
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            config.sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBuf * 2
+        )
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return
+        }
+
+        talkRecorder = recorder
+        recorder.startRecording()
+
+        micCaptureThread = Thread({
+            val buf = ByteArray(minBuf)
+            while (running.get() && talkoverEnabled.get() && !Thread.currentThread().isInterrupted) {
+                val read = recorder.read(buf, 0, buf.size)
+                if (read > 0) {
+                    val shortBuf = ByteBuffer.wrap(buf, 0, read)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .asShortBuffer()
+                    val chunk = ShortArray(shortBuf.remaining())
+                    shortBuf.get(chunk)
+
+                    // Mantieni la coda corta per evitare latenza o accumulo voce
+                    while (micQueue.size > 16) {
+                        micQueue.poll()
+                    }
+                    micQueue.offer(chunk)
+                }
+            }
+        }, "MicTalkoverThread").apply { start() }
+    }
+
+    private fun stopTalkoverCapture() {
+        try { micCaptureThread?.interrupt() } catch (_: Exception) {}
+        micCaptureThread = null
+        try { talkRecorder?.stop() } catch (_: Exception) {}
+        try { talkRecorder?.release() } catch (_: Exception) {}
+        talkRecorder = null
+        micQueue.clear()
     }
 
     private fun streamLoop() {
@@ -128,11 +204,15 @@ class IcecastStreamer(
                     onStatus("Playlist vuota", -1)
                     return
                 }
+                if (talkoverEnabled.get()) {
+                    startTalkoverCapture()
+                }
                 do {
                     for ((idx, track) in config.playlist.withIndex()) {
                         if (!running.get()) break
-                        onStatus("In onda (${idx + 1}/${config.playlist.size}): ${track.title}", idx)
-                        streamSingleTrack(Uri.parse(track.uri), encoder, out)
+                        val suffix = if (talkoverEnabled.get()) " [TALK]" else ""
+                        onStatus("In onda (${idx + 1}/${config.playlist.size}): ${track.title}$suffix", idx)
+                        streamSingleTrack(Uri.parse(track.uri), encoder, out, idx, track.title)
                     }
                 } while (running.get() && config.loopPlaylist)
 
@@ -147,6 +227,7 @@ class IcecastStreamer(
             }
         } finally {
             running.set(false)
+            stopTalkoverCapture()
             try { recorder?.stop() } catch (_: Exception) {}
             try { recorder?.release() } catch (_: Exception) {}
             try { encoder.stop() } catch (_: Exception) {}
@@ -161,11 +242,14 @@ class IcecastStreamer(
     private fun streamSingleTrack(
         uri: Uri,
         encoder: MediaCodec,
-        out: BufferedOutputStream
+        out: BufferedOutputStream,
+        trackIndex: Int,
+        trackTitle: String
     ) {
         val bytesPerSecond = config.sampleRate * 4.0
         val startNs = System.nanoTime()
         var totalPcmBytesSent = 0L
+        var lastTalkState = talkoverEnabled.get()
 
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
@@ -205,6 +289,13 @@ class IcecastStreamer(
             val info = MediaCodec.BufferInfo()
 
             while (running.get() && !outputEos) {
+                val talkActive = talkoverEnabled.get()
+                if (talkActive != lastTalkState) {
+                    lastTalkState = talkActive
+                    val suffix = if (talkActive) " [TALK]" else ""
+                    onStatus("In onda (${trackIndex + 1}/${config.playlist.size}): $trackTitle$suffix", trackIndex)
+                }
+
                 if (!inputEos) {
                     val inIdx = decoder.dequeueInputBuffer(5000)
                     if (inIdx >= 0) {
@@ -232,7 +323,8 @@ class IcecastStreamer(
 
                         val monoPcm = downmixToMono16(rawPcm, srcChannels)
                         val resampledPcm = resampleLinear16(monoPcm, srcRate, config.sampleRate)
-                        val stereoPcm = monoToStereo16(resampledPcm)
+                        val mixedMonoPcm = mixMusicWithTalkover(resampledPcm, talkActive)
+                        val stereoPcm = monoToStereo16(mixedMonoPcm)
 
                         val expectedElapsedNs = ((totalPcmBytesSent / bytesPerSecond) * 1_000_000_000.0).toLong()
                         val actualElapsedNs = System.nanoTime() - startNs
@@ -255,6 +347,49 @@ class IcecastStreamer(
             try { decoder?.release() } catch (_: Exception) {}
             extractor.release()
         }
+    }
+
+    private fun mixMusicWithTalkover(
+        musicMonoPcm: ByteArray,
+        talkActive: Boolean,
+        duckTarget: Float = 0.28f,
+        micGain: Float = 1.35f
+    ): ByteArray {
+        val musicBuf = ByteBuffer.wrap(musicMonoPcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val count = musicBuf.remaining()
+        val outBuf = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+
+        val targetGain = if (talkActive) duckTarget else 1.0f
+        val step = 0.015f
+
+        var micChunk = if (talkActive) micQueue.poll() else null
+        var micPos = 0
+
+        for (i in 0 until count) {
+            if (currentDuckGain < targetGain) {
+                currentDuckGain = (currentDuckGain + step).coerceAtMost(targetGain)
+            } else if (currentDuckGain > targetGain) {
+                currentDuckGain = (currentDuckGain - step).coerceAtLeast(targetGain)
+            }
+
+            val m = musicBuf.get(i) * currentDuckGain
+            var voiceSample = 0f
+
+            if (talkActive) {
+                if (micChunk == null || micPos >= micChunk.size) {
+                    micChunk = micQueue.poll()
+                    micPos = 0
+                }
+                if (micChunk != null && micPos < micChunk.size) {
+                    voiceSample = micChunk[micPos++] * micGain
+                }
+            }
+
+            val mixed = (m + voiceSample).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            outBuf.putShort(mixed)
+        }
+
+        return outBuf.array()
     }
 
     private fun downmixToMono16(pcm: ByteArray, channels: Int): ByteArray {
